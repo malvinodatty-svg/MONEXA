@@ -1,1 +1,17 @@
+Hasil review M7 terhadap docker-compose.yml, .env.example, dan respons API (tes lokal via Docker Compose).
 
+## Sudah baik
+- Secret di docker-compose.yml dibaca dari .env via ${...}
+- .env masuk .gitignore
+- DB (3306) dan backend (8000) tidak di-expose ke host; hanya Nginx (8080)
+- Request tanpa token → 401; token palsu → 401
+- bcrypt dipakai (10 rounds), header X-Frame-Options/nosniff aktif
+
+## Temuan
+1. [Tinggi] backend/.env.example memakai JWT_SECRET=monexa_secret (lemah/bisa ditebak). Ganti ke placeholder seperti root .env.example dan tolak start jika secret kosong/< 32 karakter. @Nawap @Satrio
+2. [Sedang] Access-Control-Allow-Origin: * . Batasi ke origin frontend. @Nawap
+3. [Rendah] Header X-Powered-By: Express aktif. Matikan (app.disable('x-powered-by') / helmet). @Nawap
+4. [Rendah] BCRYPT_ROUNDS dan expiresIn ("1h") hardcode, dan expiresIn duplikat di config/jwt.js dan authController.js. Pindah ke env (BCRYPT_ROUNDS, JWT_EXPIRES_IN) dan satu sumber. @Nawap
+5. [Rendah] RUSTFS_ACCESS_KEY=cloudwalletadmin adalah username default yang mudah ditebak. Ganti placeholder. @Satrio
+
+Review oleh Rifqi (M7). Akan saya cek ulang setelah perbaikan.
