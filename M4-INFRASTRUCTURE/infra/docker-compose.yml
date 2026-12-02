@@ -1,0 +1,95 @@
+# CloudWallet - Starter Docker Compose (dibuat M4, untuk dilanjutkan M5)
+# Jalankan dari folder infra/:  docker compose up -d --build
+# Asumsi: folder ../frontend dan ../backend masing-masing punya Dockerfile.
+
+name: cloudwallet
+
+services:
+  # ---------- Reverse proxy: satu-satunya pintu masuk dari luar ----------
+  cloudwallet-proxy:
+    image: nginx:1.27-alpine
+    container_name: cloudwallet-proxy
+    ports:
+      - "${PUBLIC_HTTP_PORT:-80}:80"
+      # - "443:443"   # aktifkan jika memakai HTTPS
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # - ./nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - cloudwallet-frontend
+      - cloudwallet-backend
+    networks:
+      - public-net
+    restart: unless-stopped
+
+  # ---------- Frontend ----------
+  cloudwallet-frontend:
+    build: ../frontend
+    container_name: cloudwallet-frontend
+    networks:
+      - public-net
+    restart: unless-stopped
+
+  # ---------- Backend API ----------
+  cloudwallet-backend:
+    build: ../backend
+    container_name: cloudwallet-backend
+    env_file: .env
+    depends_on:
+      cloudwallet-database:
+        condition: service_healthy
+      cloudwallet-object-storage:
+        condition: service_healthy
+    networks:
+      - public-net    # dijangkau Nginx
+      - private-net   # akses database & storage
+    restart: unless-stopped
+
+  # ---------- Database (service terpisah dari backend - R12) ----------
+  cloudwallet-database:
+    image: postgres:16-alpine
+    container_name: cloudwallet-database
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - private-net
+    restart: unless-stopped
+
+  # ---------- Object Storage untuk digital receipt (M6 melanjutkan) ----------
+  cloudwallet-object-storage:
+    image: minio/minio:latest
+    container_name: cloudwallet-object-storage
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - storage-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - private-net
+    restart: unless-stopped
+
+# public-net  : dapat dijangkau reverse proxy
+# private-net : internal, tidak punya akses dari luar (database & storage)
+networks:
+  public-net:
+  private-net:
+    internal: true
+
+volumes:
+  db-data:
+  storage-data:
