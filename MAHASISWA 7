@@ -1,3 +1,573 @@
+diff --git a/.env.example b/.env.example
+index 65bd7b5..42c4371 100644
+--- a/.env.example
++++ b/.env.example
+@@ -12,6 +12,9 @@ DB_ROOT_PASSWORD=ganti_password_root
+ 
+ # Backend
+ JWT_SECRET=ganti_dengan_string_acak_panjang
++JWT_EXPIRES_IN=1h
++BCRYPT_ROUNDS=10
++LOGIN_RATE_LIMIT_MAX=5
+ 
+ # Object storage (RustFS, S3-compatible)
+ RUSTFS_ACCESS_KEY=cloudwalletadmin
+diff --git a/backend/.env.example b/backend/.env.example
+index c2e5034..e98d822 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -4,4 +4,10 @@ DB_USER=root
+ DB_PASSWORD=
+ DB_NAME=monexa_db
+ DB_PORT=3306
+-JWT_SECRET=monexa_secret
++# Wajib diisi acak, minimal 32 karakter (aplikasi menolak jalan jika lemah)
++JWT_SECRET=ganti_dengan_string_acak_panjang_minimal_32_karakter
++JWT_EXPIRES_IN=1h
++BCRYPT_ROUNDS=10
++# Kosongkan jika lewat Nginx (satu origin). Isi hanya untuk dev, mis. http://localhost:5173
++CORS_ORIGIN=
++LOGIN_RATE_LIMIT_MAX=5
+diff --git a/backend/server.js b/backend/server.js
+index acd61b5..48a811b 100644
+--- a/backend/server.js
++++ b/backend/server.js
+@@ -1,6 +1,10 @@
+-const app = require('./src/app');
+ require('dotenv').config();
+ 
++const { getSecret } = require('./src/config/jwt');
++getSecret(); // berhenti jika JWT_SECRET kosong/lemah/placeholder
++
++const app = require('./src/app');
++
+ const PORT = process.env.PORT || 8000;
+ app.listen(PORT, () => {
+     console.log(`Server CloudWallet running on port ${PORT}`);
+diff --git a/backend/src/app.js b/backend/src/app.js
+index cb18f98..0a2a902 100644
+--- a/backend/src/app.js
++++ b/backend/src/app.js
+@@ -7,8 +7,18 @@ const transactionRoutes = require("./routes/transactionRoutes");
+ 
+ const app = express();
+ 
+-app.use(cors());
+-app.use(express.json());
++app.disable("x-powered-by");
++app.set("trust proxy", 1); // di belakang Nginx: IP klien dari Nginx, bukan header palsu
++
++// Lewat Nginx, frontend dan API satu origin sehingga CORS tidak diperlukan.
++// Isi CORS_ORIGIN (pisahkan koma) hanya untuk dev, mis. http://localhost:5173
++if (process.env.CORS_ORIGIN) {
++    app.use(cors({
++        origin: process.env.CORS_ORIGIN.split(",").map((origin) => origin.trim())
++    }));
++}
++
++app.use(express.json({ limit: "10kb" }));
+ 
+ app.get("/", (req, res) => {
+     res.json({
+diff --git a/backend/src/config/jwt.js b/backend/src/config/jwt.js
+index ca0e419..d2ba3fa 100644
+--- a/backend/src/config/jwt.js
++++ b/backend/src/config/jwt.js
+@@ -1,5 +1,34 @@
+-// Konfigurasi JWT (opsional helper / konstanta token)
++// Konfigurasi JWT & password hashing. Semua nilai dibaca dari environment (.env).
++// Tidak ada secret bawaan: jika JWT_SECRET lemah/kosong, aplikasi menolak jalan.
++const WEAK_SECRETS = ["default_secret_key", "monexa_secret", "secret", "changeme", "password"];
++
++const getSecret = () => {
++    const secret = process.env.JWT_SECRET;
++
++    if (
++        !secret ||
++        secret.length < 32 ||
++        secret.toLowerCase().startsWith("ganti") ||
++        WEAK_SECRETS.includes(secret.toLowerCase())
++    ) {
++        throw new Error(
++            "JWT_SECRET tidak aman: wajib diisi, minimal 32 karakter, dan bukan placeholder/nilai bawaan"
++        );
++    }
++
++    return secret;
++};
++
++const getExpiresIn = () => process.env.JWT_EXPIRES_IN || "1h";
++
++const getBcryptRounds = () => {
++    const rounds = parseInt(process.env.BCRYPT_ROUNDS, 10);
++    return Number.isInteger(rounds) && rounds >= 10 && rounds <= 14 ? rounds : 10;
++};
++
+ module.exports = {
+-    secret: process.env.JWT_SECRET || "default_secret_key",
+-    expiresIn: "1h"
++    algorithm: "HS256",
++    getSecret,
++    getExpiresIn,
++    getBcryptRounds
+ };
+diff --git a/backend/src/controllers/authController.js b/backend/src/controllers/authController.js
+index 668a616..6224b14 100644
+--- a/backend/src/controllers/authController.js
++++ b/backend/src/controllers/authController.js
+@@ -3,6 +3,10 @@ const crypto = require("crypto");
+ const jwt = require("jsonwebtoken");
+ const pool = require("../config/database");
+ const { isValidEmail } = require("../utils/validators");
++const { getSecret, getExpiresIn, getBcryptRounds, algorithm } = require("../config/jwt");
++
++// ADMIN tidak boleh dibuat lewat register publik (dibuat manual oleh admin/seed)
++const SELF_REGISTER_ROLES = ["USER", "MERCHANT"];
+ 
+ const normalizePhone = (phone) => {
+     if (phone === undefined || phone === null || phone === "") return null;
+@@ -44,9 +48,17 @@ const register = async (req, res) => {
+         });
+     }
+ 
+-    if (typeof password !== "string" || password.length < 8) {
++    if (typeof password !== "string" || password.length < 8 || password.length > 72) {
+         return res.status(400).json({
+-            message: "Password minimal 8 karakter"
++            message: "Password harus 8 sampai 72 karakter"
++        });
++    }
++
++    const role = String(req.body.role || "USER").toUpperCase();
++
++    if (!SELF_REGISTER_ROLES.includes(role)) {
++        return res.status(400).json({
++            message: "Role tidak valid"
+         });
+     }
+ 
+@@ -69,15 +81,12 @@ const register = async (req, res) => {
+         }
+ 
+         // Hash password
+-        const hashedPassword = await bcrypt.hash(password, 10);
++        const hashedPassword = await bcrypt.hash(password, getBcryptRounds());
+ 
+         // User + wallet dibuat dalam satu transaksi,
+         // supaya tidak ada user tanpa wallet
+         await connection.beginTransaction();
+ 
+-        const allowedRoles = ["USER", "MERCHANT", "ADMIN"];
+-        const requestedRole = String(req.body.role || "USER").toUpperCase();
+-        const role = allowedRoles.includes(requestedRole) ? requestedRole : "USER";
+         const userId = crypto.randomUUID();
+         const walletId = crypto.randomUUID();
+         const walletNumber = generateWalletNumber();
+@@ -163,6 +172,13 @@ const login = async (req, res) => {
+             });
+         }
+ 
++        // Akun yang dinonaktifkan tidak boleh login
++        if (user.status !== "active") {
++            return res.status(403).json({
++                message: "Akun tidak aktif"
++            });
++        }
++
+         // Buat JWT
+         const token = jwt.sign(
+             {
+@@ -170,9 +186,10 @@ const login = async (req, res) => {
+                 email: user.email,
+                 role: user.role
+             },
+-            process.env.JWT_SECRET,
++            getSecret(),
+             {
+-                expiresIn: "1h"
++                expiresIn: getExpiresIn(),
++                algorithm
+             }
+         );
+ 
+diff --git a/backend/src/controllers/transactionController.js b/backend/src/controllers/transactionController.js
+index f237fa2..7b900fc 100644
+--- a/backend/src/controllers/transactionController.js
++++ b/backend/src/controllers/transactionController.js
+@@ -352,6 +352,11 @@ const transfer = async (req, res) => {
+             throw new HttpError(404, "Penerima tidak ditemukan");
+         }
+ 
++        // Nama pengguna tidak unik: jika lebih dari satu wallet cocok, jangan menebak
++        if (receivers.length > 1) {
++            throw new HttpError(400, "Penerima ambigu, gunakan nomor HP atau nomor wallet");
++        }
++
+         const senderId = senders[0].id;
+         const receiverId = receivers[0].id;
+ 
+diff --git a/backend/src/middleware/authMiddleware.js b/backend/src/middleware/authMiddleware.js
+index 069bcfa..2f5d3fd 100644
+--- a/backend/src/middleware/authMiddleware.js
++++ b/backend/src/middleware/authMiddleware.js
+@@ -1,4 +1,7 @@
+ const jwt = require("jsonwebtoken");
++const { getSecret, algorithm } = require("../config/jwt");
++
++const VALID_ROLES = ["USER", "MERCHANT", "ADMIN"];
+ 
+ const authenticateToken = (req, res, next) => {
+ 
+@@ -21,12 +24,26 @@ const authenticateToken = (req, res, next) => {
+ 
+     try {
+ 
+-        const decoded = jwt.verify(
+-            token,
+-            process.env.JWT_SECRET
+-        );
++        // Algoritma ditulis eksplisit agar token "alg: none" atau algoritma lain ditolak
++        const decoded = jwt.verify(token, getSecret(), {
++            algorithms: [algorithm]
++        });
+ 
+-        req.user = decoded;
++        if (
++            !decoded ||
++            typeof decoded.id !== "string" ||
++            !VALID_ROLES.includes(decoded.role)
++        ) {
++            return res.status(401).json({
++                message: "Token tidak valid atau sudah kedaluwarsa"
++            });
++        }
++
++        req.user = {
++            id: decoded.id,
++            email: decoded.email,
++            role: decoded.role
++        };
+ 
+         next();
+ 
+diff --git a/backend/src/middleware/rateLimit.js b/backend/src/middleware/rateLimit.js
+new file mode 100644
+index 0000000..52d8b1d
+--- /dev/null
++++ b/backend/src/middleware/rateLimit.js
+@@ -0,0 +1,35 @@
++// Rate limiter sederhana (in-memory, tanpa dependency baru) per IP.
++// IP klien dibaca dari req.ip; app.set("trust proxy", 1) di app.js membuat Express
++// memakai IP yang dicatat Nginx, bukan nilai X-Forwarded-For yang dipalsukan klien.
++const createRateLimiter = ({ windowMs, max, message }) => {
++    const hits = new Map();
++
++    setInterval(() => {
++        const now = Date.now();
++        for (const [key, entry] of hits) {
++            if (entry.resetAt <= now) hits.delete(key);
++        }
++    }, windowMs).unref();
++
++    return (req, res, next) => {
++        const now = Date.now();
++        const key = req.ip;
++        let entry = hits.get(key);
++
++        if (!entry || entry.resetAt <= now) {
++            entry = { count: 0, resetAt: now + windowMs };
++            hits.set(key, entry);
++        }
++
++        entry.count += 1;
++
++        if (entry.count > max) {
++            res.set("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
++            return res.status(429).json({ message });
++        }
++
++        next();
++    };
++};
++
++module.exports = { createRateLimiter };
+diff --git a/backend/src/middleware/roleMiddleware.js b/backend/src/middleware/roleMiddleware.js
+new file mode 100644
+index 0000000..41786b8
+--- /dev/null
++++ b/backend/src/middleware/roleMiddleware.js
+@@ -0,0 +1,19 @@
++// Otorisasi berbasis role (R3). Dipakai SETELAH authMiddleware (req.user sudah terisi).
++// Contoh: router.get("/admin/users", verifyToken, authorize("ADMIN"), handler)
++const authorize = (...allowedRoles) => (req, res, next) => {
++    if (!req.user) {
++        return res.status(401).json({
++            message: "Token tidak ditemukan"
++        });
++    }
++
++    if (!allowedRoles.includes(req.user.role)) {
++        return res.status(403).json({
++            message: "Anda tidak memiliki akses ke resource ini"
++        });
++    }
++
++    next();
++};
++
++module.exports = { authorize };
+diff --git a/backend/src/routes/authRoutes.js b/backend/src/routes/authRoutes.js
+index aa09b1b..2dd0f83 100644
+--- a/backend/src/routes/authRoutes.js
++++ b/backend/src/routes/authRoutes.js
+@@ -1,8 +1,21 @@
+ const express = require('express');
+ const router = express.Router();
+ const { register, login } = require('../controllers/authController');
++const { createRateLimiter } = require('../middleware/rateLimit');
+ 
+-router.post('/register', register);
+-router.post('/login', login);
++// Batasi percobaan login/register per IP (mencegah brute force)
++const loginLimiter = createRateLimiter({
++    windowMs: 60 * 1000,
++    max: Number(process.env.LOGIN_RATE_LIMIT_MAX) || 5,
++    message: "Terlalu banyak percobaan login, coba lagi nanti"
++});
++const registerLimiter = createRateLimiter({
++    windowMs: 60 * 1000,
++    max: Number(process.env.REGISTER_RATE_LIMIT_MAX) || 10,
++    message: "Terlalu banyak percobaan registrasi, coba lagi nanti"
++});
++
++router.post('/register', registerLimiter, register);
++router.post('/login', loginLimiter, login);
+ 
+ module.exports = router;
+diff --git a/backend/src/routes/transactionRoutes.js b/backend/src/routes/transactionRoutes.js
+index 45ace8b..4b1d40b 100644
+--- a/backend/src/routes/transactionRoutes.js
++++ b/backend/src/routes/transactionRoutes.js
+@@ -1,6 +1,10 @@
+ const express = require('express');
+ const router = express.Router();
+ const verifyToken = require('../middleware/authMiddleware');
++const { authorize } = require('../middleware/roleMiddleware');
++
++// Hanya USER dan MERCHANT yang punya wallet transaksional; ADMIN tidak boleh bertransaksi
++const userOnly = authorize('USER', 'MERCHANT');
+ const {
+     topUp,
+     transfer,
+@@ -9,11 +13,11 @@ const {
+     getDetail
+ } = require('../controllers/transactionController');
+ 
+-router.post('/topup', verifyToken, topUp);
+-router.post('/transfer', verifyToken, transfer);
+-router.post('/payment', verifyToken, payment);
+-router.get('/', verifyToken, getHistory);
+-router.get('/history', verifyToken, getHistory);
+-router.get('/:id', verifyToken, getDetail);
++router.post('/topup', verifyToken, userOnly, topUp);
++router.post('/transfer', verifyToken, userOnly, transfer);
++router.post('/payment', verifyToken, userOnly, payment);
++router.get('/', verifyToken, userOnly, getHistory);
++router.get('/history', verifyToken, userOnly, getHistory);
++router.get('/:id', verifyToken, userOnly, getDetail);
+ 
+ module.exports = router;
+diff --git a/backend/src/routes/walletRoutes.js b/backend/src/routes/walletRoutes.js
+index 561eff0..bb94c80 100644
+--- a/backend/src/routes/walletRoutes.js
++++ b/backend/src/routes/walletRoutes.js
+@@ -1,12 +1,16 @@
+ const express = require('express');
+ const router = express.Router();
+ const verifyToken = require('../middleware/authMiddleware');
++const { authorize } = require('../middleware/roleMiddleware');
++
++// Hanya USER dan MERCHANT yang punya wallet transaksional; ADMIN tidak boleh bertransaksi
++const userOnly = authorize('USER', 'MERCHANT');
+ const { getBalance } = require('../controllers/walletController');
+ const { transfer, topUp, payment } = require('../controllers/transactionController');
+ 
+-router.get('/balance', verifyToken, getBalance);
+-router.post('/transfer', verifyToken, transfer);
+-router.post('/topup', verifyToken, topUp);
+-router.post('/payment', verifyToken, payment);
++router.get('/balance', verifyToken, userOnly, getBalance);
++router.post('/transfer', verifyToken, userOnly, transfer);
++router.post('/topup', verifyToken, userOnly, topUp);
++router.post('/payment', verifyToken, userOnly, payment);
+ 
+ module.exports = router;
+diff --git a/backend/tests/security.test.js b/backend/tests/security.test.js
+new file mode 100644
+index 0000000..00f09b7
+--- /dev/null
++++ b/backend/tests/security.test.js
+@@ -0,0 +1,159 @@
++// Security test M7 (T01-T21). Jalankan SETELAH backend hidup:
++//   docker compose exec backend node tests/security.test.js
++// atau lokal: BASE_URL=http://localhost:8000 JWT_SECRET=... node tests/security.test.js
++// Catatan: T19 menghabiskan kuota rate limit login; tunggu 1 menit sebelum menjalankan ulang.
++const jwt = require("jsonwebtoken");
++
++const BASE = process.env.BASE_URL || "http://127.0.0.1:8000";
++const SECRET = process.env.JWT_SECRET;
++const results = [];
++
++const record = (id, name, pass, detail = "") => {
++    results.push({ id, name, pass, detail });
++    console.log(`${pass ? "PASS" : "FAIL"}  ${id}  ${name}${detail ? "  -> " + detail : ""}`);
++};
++
++const call = async (method, path, { token, body, headers = {} } = {}) => {
++    const res = await fetch(BASE + path, {
++        method,
++        headers: {
++            "Content-Type": "application/json",
++            ...(token ? { Authorization: `Bearer ${token}` } : {}),
++            ...headers
++        },
++        body: body === undefined ? undefined : JSON.stringify(body)
++    });
++    let json = null;
++    try { json = await res.json(); } catch (e) { /* bukan JSON */ }
++    return { status: res.status, json, headers: res.headers };
++};
++
++const stamp = Date.now();
++const mkUser = async (tag, role = "USER") => {
++    const email = `m7_${tag}_${stamp}@test.local`;
++    const phone = `08${String(stamp).slice(-8)}${tag === "a" ? "1" : tag === "b" ? "2" : "3"}`;
++    const reg = await call("POST", "/api/auth/register", {
++        body: { name: `M7 ${tag} ${stamp}`, email, password: "Password123!", phone, role }
++    });
++    const login = await call("POST", "/api/auth/login", { body: { email, password: "Password123!" } });
++    return { email, phone, wallet: reg.json && reg.json.wallet_number, token: login.json && login.json.token, reg, login };
++};
++
++const balanceOf = async (token) => (await call("GET", "/api/wallet/balance", { token })).json.balance;
++
++(async () => {
++    if (!SECRET) {
++        console.log("PERINGATAN: JWT_SECRET tidak ada di environment; T03-T07 dilewati.");
++    }
++
++    // ---------- Persiapan ----------
++    const A = await mkUser("a");
++    const B = await mkUser("b");
++    if (!A.token || !B.token) {
++        console.log("Gagal membuat user uji:", A.reg.status, A.reg.json, A.login.status, A.login.json);
++        process.exit(2);
++    }
++    await call("POST", "/api/wallet/topup", { token: A.token, body: { amount: 1000 } });
++
++    // ---------- Autentikasi ----------
++    let r = await call("GET", "/api/wallet/balance");
++    record("T01", "Tanpa token ditolak", r.status === 401, `status ${r.status}`);
++
++    r = await call("GET", "/api/wallet/balance", { token: "abc.def.ghi" });
++    record("T02", "Token palsu ditolak", r.status === 401, `status ${r.status}`);
++
++    if (SECRET) {
++        const expired = jwt.sign({ id: "x", role: "USER" }, SECRET, { expiresIn: -10 });
++        r = await call("GET", "/api/wallet/balance", { token: expired });
++        record("T03", "Token kedaluwarsa ditolak", r.status === 401, `status ${r.status}`);
++
++        const wrong = jwt.sign({ id: "x", role: "USER" }, SECRET + "x");
++        r = await call("GET", "/api/wallet/balance", { token: wrong });
++        record("T04", "Token secret lain ditolak", r.status === 401, `status ${r.status}`);
++
++        const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
++        const none = `${b64({ alg: "none", typ: "JWT" })}.${b64({ id: "x", role: "ADMIN" })}.`;
++        r = await call("GET", "/api/wallet/balance", { token: none });
++        record("T05", "Token alg=none ditolak", r.status === 401, `status ${r.status}`);
++
++        const adminToken = jwt.sign({ id: "admin-test", role: "ADMIN" }, SECRET);
++        r = await call("GET", "/api/wallet/balance", { token: adminToken });
++        record("T06", "Role ADMIN diblok dari endpoint wallet (role guard)", r.status === 403, `status ${r.status}`);
++    }
++
++    // ---------- Otorisasi / ownership ----------
++    const topup = await call("POST", "/api/wallet/topup", { token: A.token, body: { amount: 10 } });
++    const txId = topup.json && topup.json.transactionId;
++    r = await call("GET", `/api/transactions/${txId}`, { token: B.token });
++    record("T08", "User B tidak bisa baca transaksi User A", r.status === 404, `status ${r.status}`);
++    r = await call("GET", `/api/transactions/${txId}`, { token: A.token });
++    record("T08b", "Pemilik bisa baca transaksinya (kontrol)", r.status === 200, `status ${r.status}`);
++
++    const aBefore = await balanceOf(A.token);
++    const bBefore = await balanceOf(B.token);
++    r = await call("POST", "/api/wallet/transfer", {
++        token: A.token,
++        body: { amount: 5, recipient: B.wallet, source_wallet_id: "milik-orang-lain", from: B.wallet, user_id: "x" }
++    });
++    const aAfter = await balanceOf(A.token);
++    const bAfter = await balanceOf(B.token);
++    record("T09", "Field wallet asal dari body diabaikan (A debit, B hanya kredit)",
++        r.status === 201 && aAfter === aBefore - 5 && bAfter === bBefore + 5, `A ${aBefore}->${aAfter}, B ${bBefore}->${bAfter}`);
++
++    const adm = await mkUser("c", "ADMIN");
++    record("T10", "Register dengan role ADMIN ditolak", adm.reg.status === 400, `status ${adm.reg.status}`);
++
++    // ---------- Validasi finansial ----------
++    for (const [id, name, amount] of [["T11", "Nominal negatif", -5], ["T12", "Nominal 0", 0], ["T13", "Nominal teks", "abc"]]) {
++        r = await call("POST", "/api/wallet/topup", { token: A.token, body: { amount } });
++        record(id, `${name} ditolak`, r.status === 400, `status ${r.status}`);
++    }
++
++    const before = await balanceOf(A.token);
++    r = await call("POST", "/api/wallet/transfer", { token: A.token, body: { amount: before + 1000000, recipient: B.wallet } });
++    record("T14", "Saldo kurang ditolak & saldo tidak berubah",
++        r.status === 400 && (await balanceOf(A.token)) === before, `status ${r.status}`);
++
++    r = await call("POST", "/api/wallet/transfer", { token: A.token, body: { amount: 1, recipient: A.wallet } });
++    record("T15", "Transfer ke diri sendiri ditolak", r.status === 400, `status ${r.status}`);
++
++    r = await call("POST", "/api/wallet/transfer", { token: A.token, body: { amount: 1, recipient: "MX-0000-0000" } });
++    record("T16", "Transfer ke wallet tidak ada -> 404 & saldo tetap",
++        r.status === 404 && (await balanceOf(A.token)) === before, `status ${r.status}`);
++
++    // T17: lima transfer paralel, saldo hanya cukup untuk sebagian
++    const start = await balanceOf(A.token);
++    const each = Math.floor(start * 0.6);
++    const burst = await Promise.all(
++        Array.from({ length: 5 }, () => call("POST", "/api/wallet/transfer", { token: A.token, body: { amount: each, recipient: B.wallet } }))
++    );
++    const ok = burst.filter((x) => x.status === 201).length;
++    const end = await balanceOf(A.token);
++    record("T17", "Transfer paralel: saldo tidak negatif & tidak dobel-spend",
++        end >= 0 && ok * each <= start && end === start - ok * each, `${ok}/5 berhasil, saldo ${start}->${end}`);
++
++    // ---------- Input berbahaya & kebocoran data ----------
++    r = await call("POST", "/api/auth/login", { body: { email: "' OR 1=1 --", password: "x" } });
++    record("T18", "SQL injection pada login tidak bypass", r.status === 401 || r.status === 400, `status ${r.status}`);
++
++    const hist = await call("GET", "/api/transactions", { token: A.token });
++    const leaked = JSON.stringify([A.login.json, hist.json]).toLowerCase().includes("password");
++    record("T20", "Respons tidak memuat password/hash", !leaked);
++
++    r = await call("GET", "/api/wallet/balance", { token: A.token });
++    const xpb = r.headers.get("x-powered-by");
++    const acao = r.headers.get("access-control-allow-origin");
++    record("T21", "Tanpa X-Powered-By dan tanpa CORS wildcard", !xpb && acao !== "*", `x-powered-by=${xpb}, acao=${acao}`);
++
++    // ---------- Rate limit (terakhir) ----------
++    let got429 = false;
++    for (let i = 0; i < 12 && !got429; i++) {
++        const x = await call("POST", "/api/auth/login", { body: { email: A.email, password: "salah-" + i } });
++        if (x.status === 429) got429 = true;
++    }
++    record("T19", "Percobaan login berulang kena 429", got429);
++
++    const failed = results.filter((x) => !x.pass);
++    console.log(`\nRingkasan: ${results.length - failed.length}/${results.length} lulus`);
++    process.exit(failed.length ? 1 : 0);
++})().catch((e) => { console.error(e); process.exit(2); });
+
 Hasil review M7 terhadap docker-compose.yml, .env.example, dan respons API (tes lokal via Docker Compose).
 
 ## Sudah baik
